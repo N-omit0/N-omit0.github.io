@@ -1,0 +1,121 @@
+---
+import WidgetLayout from "./WidgetLayout.astro";
+import MusicPlayerClient from "./MusicPlayerClient.svelte";
+
+const PLAYLIST_ID = "18820240781";
+
+export type Song = {
+	id: number;
+	name: string;
+	artist: string;
+	cover: string;
+	duration: number;
+	lyric: string;
+	translation: string;
+};
+
+const headers = {
+	"User-Agent":
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+	Referer: "https://music.163.com/",
+};
+
+function mapTrack(t: any): Song {
+	const artists = t.ar ?? t.artists ?? [];
+	const album = t.al ?? t.album ?? {};
+	return {
+		id: t.id,
+		name: t.name ?? "未知曲目",
+		artist:
+			artists.map((a: any) => a.name).filter(Boolean).join(" / ") ||
+			"未知艺术家",
+		cover: String(album.picUrl ?? "").replace(/^http:/, "https:"),
+		duration: t.dt ?? t.duration ?? 0,
+		lyric: "",
+		translation: "",
+	};
+}
+
+let songs: Song[] = [];
+let fetchError = "";
+
+try {
+	// 1. 先拿歌单完整 trackIds
+	const detailRes = await fetch(
+		`https://music.163.com/api/v6/playlist/detail?id=${PLAYLIST_ID}&n=1000`,
+		{ headers },
+	);
+	if (!detailRes.ok) throw new Error(`HTTP ${detailRes.status}`);
+	const detailJson = await detailRes.json();
+	const playlist = detailJson?.playlist;
+	const trackIds: number[] = (playlist?.trackIds ?? [])
+		.map((t: any) => Number(t?.id))
+		.filter((id: number) => Number.isFinite(id));
+
+	if (trackIds.length === 0) {
+		// 回退：万一 trackIds 为空，用 tracks
+		const tracks = playlist?.tracks ?? [];
+		songs = tracks.map(mapTrack);
+	} else {
+		// 2. 分批取歌曲详情，避免 URL 过长/限流
+		const batchSize = 200;
+		const allSongs: any[] = [];
+		for (let i = 0; i < trackIds.length; i += batchSize) {
+			const batch = trackIds.slice(i, i + batchSize);
+			const ids = encodeURIComponent(JSON.stringify(batch));
+			const songRes = await fetch(
+				`https://music.163.com/api/song/detail?ids=${ids}`,
+				{ headers },
+			);
+			if (!songRes.ok) throw new Error(`HTTP ${songRes.status}`);
+			const songJson = await songRes.json();
+			allSongs.push(...(songJson?.songs ?? []));
+			await new Promise((r) => setTimeout(r, 150));
+		}
+		// 按原歌单顺序排列，过滤掉接口没返回的（下架/版权）
+		const byId = new Map(allSongs.map((s: any) => [s.id, s]));
+		songs = trackIds
+			.map((id) => byId.get(id))
+			.filter(Boolean)
+			.map(mapTrack);
+	}
+
+	// 3. 逐首取歌词和翻译，失败则留空
+	for (const s of songs) {
+		try {
+			const lyricRes = await fetch(
+				`https://music.163.com/api/song/lyric?id=${s.id}&lv=-1&kv=1&tv=-1`,
+				{ headers },
+			);
+			if (lyricRes.ok) {
+				const lyricJson = await lyricRes.json();
+				s.lyric = lyricJson?.lrc?.lyric ?? "";
+				s.translation = lyricJson?.tlyric?.lyric ?? "";
+			}
+		} catch {
+			/* 单首歌词失败不影响整体 */
+		}
+		await new Promise((r) => setTimeout(r, 120));
+	}
+} catch (e) {
+	fetchError = e instanceof Error ? e.message : String(e);
+	console.warn("[MusicPlayer] 歌单抓取失败:", fetchError);
+}
+---
+
+<WidgetLayout
+	id="music-player"
+	name="音乐"
+	class="onload-animation"
+	style="animation-delay: 180ms"
+>
+	{
+		songs.length > 0 ? (
+			<MusicPlayerClient client:load songs={songs} />
+		) : (
+			<p class="text-sm text-[var(--btn-content)] py-2">
+				歌单加载失败{fetchError ? `：${fetchError}` : ""}
+			</p>
+		)
+	}
+</WidgetLayout>
